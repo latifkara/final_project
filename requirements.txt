@@ -1,5 +1,5 @@
 numpy>=1.21
-opencv-contrib-python>=4.5.1   # contrib is needed for the MOSSE tracker
+opencv-contrib-python>=4.5.1,<5   # contrib is needed for MOSSE; 5.x dropped the darknet loader
 dronekit>=2.9.2                # note: dronekit has issues on Python >= 3.10, see README
 pymavlink
 requests

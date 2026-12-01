@@ -1,179 +1,160 @@
+"""Detect a target with YOLOv3-tiny, follow it with a MOSSE tracker and publish
+its pixel position for controller.py.
+
+Usage:
+    python tracker.py --camera 0 --target-class 0
+
+NOTE: models/yolov3-tiny.weights is the stock COCO model (80 classes). It is not
+trained on drones, so --target-class has to be a COCO class id. See README.
+"""
+import argparse
+import time
+
 import cv2
 import numpy as np
-import time
-import pickle
 
-def current_milli_time():
-    return round(time.time() * 1000)
-model=cv2.dnn.readNetFromDarknet('models/yolo-tiny.cfg', 'models/yolov3-tiny.weights')
-objth=0.5
-confth=0.5
-nmsth=0.5
-inwidth=320
-inheight=320
-def getoutputlayers(model):
-    layernames=model.getLayerNames()
-    return [layernames[i[0]-1] for i in model.getUnconnectedOutLayers()]
-def processndraw(frame, out, timer,algila):
-    imghei = frame.shape[0]
-    imgwid = frame.shape[1]
-    classids = []
-    confs = []
-    boxes = []
-    h1 = int(imghei * 0.05)
-    h2 = int(imghei * 0.90)
-    w1 = int(imgwid * 0.25)
-    w2 = int(imgwid * 0.75)
-    for o in out:
-        for detected in o:
-            if detected[5] > objth:
-                scores = detected[5:]
-                classid = np.argmax(scores)
-                conf = scores[classid]
-                if conf > confth:
-                    center_x = int(detected[0] * imgwid)
-                    center_y = int(detected[1] * imghei)
-                    w = int(detected[2] * imgwid)
-                    h = int(detected[3] * imghei)
-                    x = int(center_x - w / 2)
-                    y = int(center_y - h / 2)
-                    classids.append(classid)
-                    confs.append(float(conf))
-                    boxes.append([x, y, w, h])
-    ind = cv2.dnn.NMSBoxes(boxes, confs, confth, nmsth)
-    for i in ind:
-        i = i[0]
-        box = boxes[i]
-        cframe = frame.copy()
-        if algila == True:
-             cv2.rectangle(frame, (box[0], box[1]), (box[0] + box[2], box[1] + box[3]), (255, 255, 0), 3)
-    if len(boxes) == 0:
-        box = []
-        cframe = frame.copy()
-    return box,cframe,h1,w1,h2,w2
-if __name__ == '__main__':
-    drawing = False
-    selected=False
-    cap = cv2.VideoCapture(0)
-    tracker=cv2.TrackerMOSSE_create()
-    initialized=False
-    bbox1=[]
+import ipc
+
+MODEL_CFG = "models/yolo-tiny.cfg"
+MODEL_WEIGHTS = "models/yolov3-tiny.weights"
+INPUT_SIZE = (320, 320)
+OBJ_THRESH = 0.5
+CONF_THRESH = 0.5
+NMS_THRESH = 0.5
+LOCK_SECONDS = 10      # target must stay in the central box this long
+MIN_SIZE_RATIO = 0.05  # and be bigger than this fraction of the frame
+REDETECT_AFTER = 10    # frames between a lock and the next re-initialisation
+
+
+def load_net(cfg=MODEL_CFG, weights=MODEL_WEIGHTS):
+    return cv2.dnn.readNetFromDarknet(cfg, weights)
+
+
+def output_layers(net):
+    # getUnconnectedOutLayers returns an Nx1 array on old OpenCV and a flat
+    # array on new versions, flatten() handles both.
+    names = net.getLayerNames()
+    return [names[i - 1] for i in np.array(net.getUnconnectedOutLayers()).flatten()]
+
+
+def create_tracker():
+    if hasattr(cv2, "legacy"):  # OpenCV >= 4.5.1 with contrib
+        return cv2.legacy.TrackerMOSSE_create()
+    return cv2.TrackerMOSSE_create()
+
+
+def detect(net, frame, target_class):
+    """Return the most confident box [x, y, w, h] of target_class, or None."""
+    h, w = frame.shape[:2]
+    blob = cv2.dnn.blobFromImage(frame, 1 / 255, INPUT_SIZE, [0, 0, 0], 1, crop=False)
+    net.setInput(blob)
+    outs = net.forward(output_layers(net))
+
+    boxes, confs = [], []
+    for out in outs:
+        for det in out:
+            # det = [cx, cy, bw, bh, objectness, class scores...]
+            # The old code compared det[5] (first class score) against the
+            # objectness threshold, which only worked for class 0.
+            if det[4] < OBJ_THRESH:
+                continue
+            scores = det[5:]
+            if int(np.argmax(scores)) != target_class:
+                continue
+            conf = float(scores[target_class])
+            if conf < CONF_THRESH:
+                continue
+            bw, bh = int(det[2] * w), int(det[3] * h)
+            x, y = int(det[0] * w - bw / 2), int(det[1] * h - bh / 2)
+            boxes.append([x, y, bw, bh])
+            confs.append(conf)
+
+    if not boxes:
+        return None
+    keep = np.array(cv2.dnn.NMSBoxes(boxes, confs, CONF_THRESH, NMS_THRESH)).flatten()
+    if keep.size == 0:
+        return None
+    best = max(keep, key=lambda i: confs[i])
+    return boxes[best]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--camera", type=int, default=0)
+    ap.add_argument("--target-class", type=int, default=0,
+                    help="COCO class id to follow (0 = person)")
+    ap.add_argument("--ipc", default=ipc.DEFAULT_PATH)
+    args = ap.parse_args()
+
+    net = load_net()
+    cap = cv2.VideoCapture(args.camera)
     if not cap.isOpened():
-        raise IOError("Cannot open webcam")
-    width=cap.get(cv2.CAP_PROP_FRAME_WIDTH)
-    height=cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
-    orta_x=int(width/2)
-    orta_y=int(height/2)
-    bbox=()
-    axy=[orta_x,orta_y]
-    # file_output='xdxd.avi'
-    # fourcc=cv2.VideoWriter_fourcc(*'FMP4')
-    # out=cv2.VideoWriter(file_output,fourcc,20.0,(int(width),int(height)))
-    fp=open("pay1.pkl","wb")
-    pickle.dump(axy,fp,protocol=2)
-    fp.close()
-    control = True
-    kit = False
-    seconds = 0
-    sayac = 0
-    algilama = True
-    drone_w = 0
-    drone_h = 0
-    # veriler = {}
-    s = 0
-    lock = False
-    speed = 0
+        raise IOError("Cannot open camera %d" % args.camera)
+
+    centre = (cap.get(cv2.CAP_PROP_FRAME_WIDTH) * 1.2 / 2,
+              cap.get(cv2.CAP_PROP_FRAME_HEIGHT) * 1.2 / 2)
+    ipc.write_target(*centre, path=args.ipc)
+
+    tracker = None
+    frames_since_lock = REDETECT_AFTER + 1
+    lock_timer = 0.0
+    lock_count = 0
+    last = time.monotonic()
+
     while True:
-        zaman = time.strftime("%S")
-        timer = cv2.getTickCount()
         ok, frame = cap.read()
-        img = cv2.resize(frame, None, fx=1.2, fy=1.2, interpolation=cv2.INTER_AREA)
-        blob = cv2.dnn.blobFromImage(img, 1 / 255, (inwidth, inheight), [0, 0, 0], 1, crop=False)
-        model.setInput(blob)
-        out = model.forward(getoutputlayers(model))
-        xbox, frame, h1, w1, h2, w2 = processndraw(img, out, timer,algilama)
-        if xbox != []:
-            (x0, y0), (x1, y1) = (xbox[0], xbox[1]), (xbox[0] + xbox[2], xbox[1] + xbox[3])
-        cv2.putText(img, "zamanlayici: " + str(seconds), (10, 40), cv2.FONT_HERSHEY_SIMPLEX, 1,
-                    (0, 0, 255), 2)
-        cv2.putText(img, "kitlenme: " + str(sayac), (10, 70), cv2.FONT_HERSHEY_SIMPLEX, 1,
-                    (0, 0, 255), 2)
-        cv2.rectangle(img, (w1, h1), (w2, h2), (255, 0, 0), 2)
-        print(s)
-        print(xbox)
-        if xbox != [] and s > 10:
-            print("test")
-            cv2.rectangle(frame, (x0, y0), (x1, y1), (0, 255, 255), 2)
-            print("algilama: ", x0,y0,x1,y1)
-            bbox1 = [x0, y0, x1 - x0, y1 - y0]
-            bbox = tuple(bbox1)
-            tracked=tracker.init(img,bbox)
-            kit = False
-            print("xbox: ",xbox)
         if not ok:
             break
-        ret,bbox=tracker.update(frame)
-        print("xbox2: ",bbox)
-        s += 1
-        if ret:
-            p1= (int(bbox[0]),int(bbox[1]))
-            p2 = (int(bbox[0] + bbox[2]), int(bbox[1] + bbox[3]))
-            drone_w = p2[0] - p1[0]
-            drone_h = p2[1] - p1[1]
-            print("değer: ",p1,p2)
-            cv2.rectangle(img,p1,p2,(0,0,255),2,1)
-            algilama = False
-            a_x=int(2*bbox[0]+bbox[2])/2
-            a_y=int(2*bbox[1]+bbox[3])/2
-            axy=[a_x,a_y]
-            cv2.arrowedLine(img, (320, 480), (int(a_x),int(a_y)), (255, 255, 255), 2)
-            if p1[0] < w1 or p1[1] < h1 or p2[0] > w2 or p2[1] > h2:
-                seconds = 0
-                # iha sağ,sol, üst, alt yönüne hareket edecek
-            else:
-                if control == True:
-                    Times = int(zaman)
-                    control = False
-                    # print("ekran boyutu: ",int(img.shape[0] * 0.15),int(img.shape[1] * 0.15))
-                    # print("drone: ",drone_h,drone_w)
-                    print()
-                if int(zaman) == Times + 1 and kit == False:
-                    if drone_h > int(img.shape[0] * 0.05) or drone_w > int(img.shape[1] * 0.05):
-                            print(zaman)
-                            seconds += 1
-                            control = True
-                            if seconds == 10:  # kitlenme gerçekleşti
-                                d1 = p1
-                                d2 = p2
-                                print(d1,d2)
-                                kit = True
-                                algilama = True
-                                sayac += 1
-                                seconds = 0
-                                s = 0
-                                lock = True
+        img = cv2.resize(frame, None, fx=1.2, fy=1.2, interpolation=cv2.INTER_AREA)
+        ih, iw = img.shape[:2]
+        # central box the target must stay inside to count towards a lock
+        box_x1, box_x2 = int(iw * 0.25), int(iw * 0.75)
+        box_y1, box_y2 = int(ih * 0.05), int(ih * 0.90)
 
-            if drone_h > int(img.shape[0] * 0.08) or drone_w > int(img.shape[1] * 0.08):
-                pass
-        else:
-            axy=[orta_x,orta_y]
-        print(axy)
-        fp=open("pay1.pkl","wb")
-        pickle.dump(axy,fp,protocol=2)
-        fp.close()
-        cv2.imshow('Webcam', img)
-        c = cv2.waitKey(5)
-        if c == 27:
-            axy=[orta_x,orta_y]
-            fp=open("pay1.pkl","wb")
-            pickle.dump(axy,fp,protocol=2)
-            fp.close()
-            # print(axy)
-            time.sleep(0.5)
+        det = detect(net, img, args.target_class)
+        if det is not None and frames_since_lock > REDETECT_AFTER:
+            tracker = create_tracker()
+            tracker.init(img, tuple(det))
+        frames_since_lock += 1
+
+        now = time.monotonic()
+        dt, last = now - last, now
+        target = centre
+
+        found = False
+        if tracker is not None:
+            found, bbox = tracker.update(img)
+        if found:
+            x, y, w, h = [int(v) for v in bbox]
+            target = (x + w / 2, y + h / 2)
+            cv2.rectangle(img, (x, y), (x + w, y + h), (0, 0, 255), 2)
+            cv2.arrowedLine(img, (320, 480), (int(target[0]), int(target[1])), (255, 255, 255), 2)
+
+            inside = x >= box_x1 and y >= box_y1 and x + w <= box_x2 and y + h <= box_y2
+            big_enough = h > ih * MIN_SIZE_RATIO or w > iw * MIN_SIZE_RATIO
+            if not inside:
+                lock_timer = 0.0
+            elif big_enough:
+                # wall clock based, the old strftime("%S") comparison broke
+                # whenever the seconds counter wrapped from 59 to 0
+                lock_timer += dt
+                if lock_timer >= LOCK_SECONDS:
+                    lock_count += 1
+                    lock_timer = 0.0
+                    frames_since_lock = 0
+        ipc.write_target(*target, path=args.ipc)
+
+        cv2.putText(img, "timer: %.1f" % lock_timer, (10, 40), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
+        cv2.putText(img, "locks: %d" % lock_count, (10, 70), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
+        cv2.rectangle(img, (box_x1, box_y1), (box_x2, box_y2), (255, 0, 0), 2)
+        cv2.imshow("tracker", img)
+        if cv2.waitKey(5) == 27:  # esc
             break
-        timer2 = cv2.getTickCount()
-        t = (timer2 - timer) / cv2.getTickFrequency()
-        print("geçen zaman: ", t)
+
+    ipc.write_target(*centre, path=args.ipc)
     cap.release()
-    out.release()
     cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()
