@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+*.avi
+*.mp4
+# runtime IPC file written by tracker, read by controller
+target.json
+pay1.pkl
