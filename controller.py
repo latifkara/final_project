@@ -1,169 +1,108 @@
-from __future__ import print_function
+"""Follow the target published by tracker.py using DroneKit (ArduPilot SITL or a real copter).
+
+Usage:
+    python controller.py --connect tcp:127.0.0.1:5762 --altitude 8
+"""
+import argparse
 import time
 
-from dronekit import connect, VehicleMode, mavutil, LocationGlobalRelative
-import math
-import pickle
-import requests
+from dronekit import VehicleMode, connect
+from pymavlink import mavutil
 
-def arm_and_takeoff( aTargetAltitude):
-    print("Basic pre-arm checks")
-    # Don't try to arm until autopilot is ready
+import geometry
+import ipc
+
+MAX_ITERATIONS = 20
+STEP_SECONDS = 3
+LOOP_PERIOD = 3
+
+
+def arm_and_takeoff(vehicle, target_alt):
+    print("pre-arm checks")
     while not vehicle.is_armable:
-        print(" Waiting for vehicle to initialise...")
+        print(" waiting for vehicle to initialise...")
         time.sleep(1)
 
-    print("Arming motors")
-    # Copter should arm in GUIDED mode
     vehicle.mode = VehicleMode("GUIDED")
     vehicle.armed = True
-    time.sleep(2)
-    # Confirm vehicle armed before attempting to take off
     while not vehicle.armed:
-        print(" Waiting for arming...")
+        print(" waiting for arming...")
         time.sleep(1)
 
-    print("Taking off!")
-    vehicle.simple_takeoff(aTargetAltitude)  # Take off to target altitude
-
+    print("taking off")
+    vehicle.simple_takeoff(target_alt)
     while True:
-        print(" Altitude: ", vehicle.location.global_relative_frame.alt)
-        if vehicle.location.global_relative_frame.alt >= aTargetAltitude * 0.95:
-            print("Reached target altitude")
-            break
+        alt = vehicle.location.global_relative_frame.alt
+        print(" altitude: %.1f" % alt)
+        if alt >= target_alt * 0.95:
+            print("reached target altitude")
+            return
         time.sleep(1)
 
-def hiz(speed):
-    vehicle.groundspeed= speed
-def send_ned_velocity(velocity_x, velocity_y, velocity_z, duration):
 
+def send_velocity(vehicle, v_n, v_e, v_d, duration):
+    """Send a velocity setpoint once per second for `duration` seconds.
+
+    The old version sent the same message `duration` times in a tight loop,
+    which finished in microseconds instead of lasting `duration` seconds.
+    The ArduPilot copter stops after about a second without a new setpoint,
+    so it has to be repeated.
+    """
     msg = vehicle.message_factory.set_position_target_local_ned_encode(
-        0,  # time_boot_ms (not used)
-        0, 0,  # target system, target component
-        mavutil.mavlink.MAV_FRAME_BODY_OFFSET_NED,  # frame
-        0b0000111111000111,  # type_mask (only speeds enabled)
-        0, 0, 0,  # x, y, z positions (not used)
-        velocity_x, velocity_y, velocity_z,  # x, y, z velocity in m/s
-        0, 0, 0,  # x, y, z acceleration (not supported yet, ignored in GCS_Mavlink)
-        0, 0)  # yaw, yaw_rate (not supported yet, ignored in GCS_Mavlink)
-    for x in range(0, duration):
-        vehicle.send_mavlink(msg)
-
-
-vehicle = connect("tcp:127.0.0.1:5762", wait_ready=True)
-a_e=320
-a_n=480
-time.sleep(2)
-arm_and_takeoff(8)
-time.sleep(2)
-counter=0
-def goto_position_target_relative_ned(x, y, down):
-
-    msg = vehicle.message_factory.set_position_target_local_ned_encode(
-        0,
-        0, 0,
-        mavutil.mavlink.MAV_FRAME_BODY_OFFSET_NED,
-        0b0000111111111000,
-        x, y, down,
         0, 0, 0,
+        mavutil.mavlink.MAV_FRAME_BODY_OFFSET_NED,
+        0b0000111111000111,  # only velocities enabled
+        0, 0, 0,
+        v_n, v_e, v_d,
         0, 0, 0,
         0, 0)
-    vehicle.send_mavlink(msg)
+    for _ in range(int(duration)):
+        vehicle.send_mavlink(msg)
+        time.sleep(1)
 
-def current_milli_time():
-    return round(time.time() * 1000)
-kord = []
-data = {}
-while True:
 
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--connect", default="tcp:127.0.0.1:5762")
+    ap.add_argument("--altitude", type=float, default=8)
+    ap.add_argument("--ipc", default=ipc.DEFAULT_PATH)
+    ap.add_argument("--stop-url", default=None,
+                    help="optional URL to GET when the target is centred, e.g. http://127.0.0.25:5000/api/cikis")
+    args = ap.parse_args()
+
+    vehicle = connect(args.connect, wait_ready=True)
     try:
-        with open("pay1.pkl", "rb") as f:
-            xd = pickle.load(f)
-            time.sleep(3)
-    except (EOFError):
-        pass
-        print("okuma hatasi")
-    a_e = xd[0]
-    a_n = xd[1]
-    dist_x = math.fabs(a_e - 320)
-    dist_y = math.fabs(a_n - 480)
-    disx=math.pow(dist_x,2)
-    disy=math.pow(dist_y,2)
-    distance=disx+disy
-    dis=math.sqrt(distance)
-    aci=math.acos(dist_y/dis)
-    aci_degree=(aci*180)/math.pi
-    print(aci_degree)
-    counter=counter+1
-    if (a_e > 300 and a_e < 360 and a_n > 200 and a_n < 280):
-        send_ned_velocity(0,0,0,1)
-        print("Position Hold")
+        arm_and_takeoff(vehicle, args.altitude)
+        time.sleep(2)
+
+        for i in range(MAX_ITERATIONS):
+            if vehicle.mode.name != "GUIDED":
+                print("mode changed to %s, leaving the loop" % vehicle.mode.name)
+                break
+
+            target = ipc.read_target(args.ipc, max_age=2.0)
+            if target is None:
+                print("no fresh target data, hovering")
+                send_velocity(vehicle, 0, 0, 0, 1)
+                continue
+
+            v_n, v_e, state = geometry.velocity_command(*target)
+            print("[%d] target=(%.0f, %.0f) state=%s v_n=%.2f v_e=%.2f" % (i, *target, state, v_n, v_e))
+            send_velocity(vehicle, v_n, v_e, 0, STEP_SECONDS)
+
+            if state == "stable" and args.stop_url and vehicle.mode.name == "PosHold":
+                import requests
+                requests.get(args.stop_url, timeout=3)
+                print("session closed")
+            time.sleep(LOOP_PERIOD)
+        else:
+            print("iteration limit (%d) reached" % MAX_ITERATIONS)
+    finally:
+        vehicle.mode = VehicleMode("RTL")
+        print("RTL")
+        time.sleep(3)
+        vehicle.close()
 
 
-    elif a_e > 320:
-        if a_n<240:
-
-            v_n = math.cos(aci)
-            v_e = math.sin(aci)
-            v_N=v_n*5
-            v_E=v_e*5
-            send_ned_velocity(v_N,v_E,0,3)
-            print (" kuzey dogu ")
-            print (v_N)
-        elif a_n>240:
-            v_n = math.cos(aci)
-            v_e = math.sin(aci)
-            v_N=-v_n*5
-            v_E=v_e*5
-            send_ned_velocity(v_N,v_E,0,3)
-            print (" guney dogu ")
-            print (-v_N)
-    elif  a_e < 320:
-
-        if a_n<240:
-
-            v_n = math.cos(aci)
-            v_e = math.sin(aci)
-            v_N=v_n*5
-            v_E=-v_e*5
-            send_ned_velocity(v_N,v_E,0,3)
-            print (" kuzey bati ")
-            print (v_N)
-        elif a_n>240:
-
-            v_n = math.cos(aci)
-            v_e = math.sin(aci)
-            v_N=-v_n*5
-            v_E=-v_e*5
-            send_ned_velocity(v_N,v_E,0,3)
-            print (" guney bati ")
-            print (-v_N)
-            #print (radian_3)
-    else:
-        send_ned_velocity(0,0,0,3)
-        print("stabil")
-        if vehicle.mode.name == 'PosHold':
-            requests.get(' http://127.0.0.25:5000 /api/cikis')
-            print("oturum kapanıyor")
-    if counter>=20:
-        print("breaking counter excedeed 40")
-        break
-    if vehicle.mode.name!="GUIDED" :
-        break
-    a_e=320
-    a_n=480
-    print (counter)
-
-
-vehicle.mode=VehicleMode("RTL")
-print ("RTL modu")
-time.sleep(3)
-vehicle.close()
-
-
-
-
-
-
-
-
+if __name__ == "__main__":
+    main()
